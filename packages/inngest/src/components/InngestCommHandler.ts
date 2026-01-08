@@ -17,17 +17,16 @@ import {
   queryKeys,
   syncKind,
 } from "../helpers/consts.ts";
-import { devServerAvailable, devServerUrl } from "../helpers/devserver.ts";
+import { devServerUrl } from "../helpers/devserver.ts";
 import { enumFromValue } from "../helpers/enum.ts";
 import {
   allProcessEnv,
-  devServerHost,
   type Env,
   getFetch,
   getMode,
   getPlatformName,
   inngestHeaders,
-  Mode,
+  type Mode,
   parseAsBoolean,
   platformSupportsStreaming,
 } from "../helpers/env.ts";
@@ -442,6 +441,7 @@ export class InngestCommHandler<
     this.frameworkName = options.frameworkName;
     this.client = options.client as Inngest.Any;
 
+    // XXX: remove for v3->v4
     if (options.id) {
       console.warn(
         `${logPrefix} The \`id\` serve option is deprecated and will be removed in v4`,
@@ -557,6 +557,10 @@ export class InngestCommHandler<
       .parse(options.streaming || this.env[envKeys.InngestStreaming]);
 
     this.fetch = options.fetch ? getFetch(options.fetch) : this.client["fetch"];
+
+    // Early validation for environments where process.env is available (Node.js).
+    // Edge environments will skip this and validate at request time instead.
+    this.validateModeConfiguration({ skipIfNoEnv: true });
   }
 
   /**
@@ -566,13 +570,7 @@ export class InngestCommHandler<
    * each time it's accessed, as it may change during execution.
    */
   protected get apiBaseUrl(): string {
-    return (
-      this._options.baseUrl ||
-      this.env[envKeys.InngestApiBaseUrl] ||
-      this.env[envKeys.InngestBaseUrl] ||
-      this.client.apiBaseUrl ||
-      defaultInngestApiBaseUrl
-    );
+    return this._options.baseUrl || this.client.apiBaseUrl;
   }
 
   /**
@@ -582,13 +580,7 @@ export class InngestCommHandler<
    * base URL each time it's accessed, as it may change during execution.
    */
   protected get eventApiBaseUrl(): string {
-    return (
-      this._options.baseUrl ||
-      this.env[envKeys.InngestEventApiBaseUrl] ||
-      this.env[envKeys.InngestBaseUrl] ||
-      this.client.eventBaseUrl ||
-      defaultInngestEventBaseUrl
-    );
+    return this._options.baseUrl || this.client.eventBaseUrl;
   }
 
   /**
@@ -772,25 +764,10 @@ export class InngestCommHandler<
       ...(await headersToForwardP),
     });
 
-    const assumedMode = getMode({ env: this.env, client: this.client });
-
-    if (assumedMode.isExplicit) {
-      this._mode = assumedMode;
-    } else {
-      const serveIsProd = await actions.isProduction?.(
-        "starting to handle request",
-      );
-      if (typeof serveIsProd === "boolean") {
-        this._mode = new Mode({
-          type: serveIsProd ? "cloud" : "dev",
-          isExplicit: false,
-        });
-      } else {
-        this._mode = assumedMode;
-      }
-    }
+    this._mode = getMode({ env: this.env, client: this.client });
 
     this.upsertKeysFromEnv();
+    this.validateModeConfiguration();
 
     return {
       timer,
@@ -1384,20 +1361,6 @@ export class InngestCommHandler<
     });
 
     return handler;
-  }
-
-  // biome-ignore lint/correctness/noUnusedPrivateClassMembers: used in the SDK
-  private get mode(): Mode | undefined {
-    return this._mode;
-  }
-
-  // biome-ignore lint/correctness/noUnusedPrivateClassMembers: used in the SDK
-  private set mode(m) {
-    this._mode = m;
-
-    if (m) {
-      this.client["mode"] = m;
-    }
   }
 
   /**
@@ -2268,9 +2231,7 @@ export class InngestCommHandler<
     let introspection:
       | UnauthenticatedIntrospection
       | AuthenticatedIntrospection = {
-      extra: {
-        is_mode_explicit: this._mode.isExplicit,
-      },
+      extra: {},
       has_event_key: this.client["eventKeySet"](),
       has_signing_key: Boolean(this.signingKey),
       function_count: registerBody.functions.length,
@@ -2332,21 +2293,11 @@ export class InngestCommHandler<
 
     let res: globalThis.Response;
 
-    // Whenever we register, we check to see if the dev server is up.  This
-    // is a noop and returns false in production. Clone the URL object to avoid
-    // mutating the property between requests.
+    // Clone the URL object to avoid mutating the property between requests.
     let registerURL = new URL(this.inngestRegisterUrl.href);
 
-    const inferredDevMode =
-      this._mode && this._mode.isInferred && this._mode.isDev;
-
-    if (inferredDevMode) {
-      const host = devServerHost(this.env);
-      const hasDevServer = await devServerAvailable(host, this.fetch);
-      if (hasDevServer) {
-        registerURL = devServerUrl(host, "/fn/register");
-      }
-    } else if (this._mode?.explicitDevUrl) {
+    // Use explicit dev server URL if provided via INNGEST_DEV=<url>
+    if (this._mode?.explicitDevUrl) {
       registerURL = devServerUrl(
         this._mode.explicitDevUrl.href,
         "/fn/register",
@@ -2444,6 +2395,18 @@ export class InngestCommHandler<
       );
     }
 
+    const isAuthError =
+      status === 401 || status === 403 || error.includes("signing key");
+
+    if (isAuthError && this._mode?.isCloud && !this.signingKey) {
+      this.log(
+        "warn",
+        `Hint: For local development, set INNGEST_DEV=1 to connect to the Inngest Dev Server.\n` +
+          `  Example: INNGEST_DEV=1 npm run dev\n` +
+          `  See: https://www.inngest.com/docs/local-development`,
+      );
+    }
+
     return { status, message: error, modified };
   }
 
@@ -2480,6 +2443,40 @@ export class InngestCommHandler<
       this.log(
         "warn",
         `Use of ${envKeys.InngestDevServerUrl} has been deprecated in v3; please use ${envKeys.InngestBaseUrl} instead. See https://www.inngest.com/docs/sdk/migration`,
+      );
+    }
+  }
+
+  /**
+   * Validate that the current mode has the configuration it requires.
+   *
+   * @param options.skipIfNoEnv - If true, skip validation when process.env is
+   *   empty. This is useful for early validation in the constructor, where edge
+   *   environments won't have environment variables available until request time.
+   */
+  private validateModeConfiguration({
+    skipIfNoEnv = false,
+  }: {
+    skipIfNoEnv?: boolean;
+  } = {}) {
+    // For early validation (constructor), skip if process.env is empty.
+    // This indicates an edge environment where env comes via request context.
+    if (skipIfNoEnv && Object.keys(this.env).length === 0) {
+      return;
+    }
+
+    // Use existing mode if set, otherwise compute it
+    const mode = this._mode ?? getMode({ env: this.env, client: this.client });
+    const hasSigningKey =
+      this.signingKey || this.env[envKeys.InngestSigningKey];
+
+    if (mode.isCloud && !hasSigningKey) {
+      throw new Error(
+        `Inngest error: A signing key is required to run in Cloud mode, but no signing key was found.\n\n` +
+          `To fix this, choose one of the following:\n` +
+          `  - For local development, set INNGEST_DEV=1 to use the Dev Server (e.g. INNGEST_DEV=1 npm run dev)\n` +
+          `  - For production, set the ${envKeys.InngestSigningKey} environment variable\n\n` +
+          `Find your keys at https://app.inngest.com/secrets`,
       );
     }
   }
@@ -2675,16 +2672,6 @@ export type HandlerResponse<Output = any, StreamOutput = any> = {
   env?: () => MaybePromise<Env | undefined>;
   headers: (key: string) => MaybePromise<string | null | undefined>;
 
-  /**
-   * Whether the current environment is production. This is used to determine
-   * some functionality like whether to connect to the dev server or whether to
-   * show debug logging.
-   *
-   * If this is not provided--or is provided and returns `undefined`--we'll try
-   * to automatically detect whether we're in production by checking various
-   * environment variables.
-   */
-  isProduction?: () => MaybePromise<boolean | undefined>;
   method: () => MaybePromise<string>;
   queryString?: (
     key: string,

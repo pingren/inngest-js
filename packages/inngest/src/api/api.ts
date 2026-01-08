@@ -1,12 +1,9 @@
 import type { fetch } from "cross-fetch";
 import { z } from "zod/v3";
 import {
-  defaultDevServerHost,
   defaultInngestApiBaseUrl,
   type ExecutionVersion,
 } from "../helpers/consts.ts";
-import { devServerAvailable } from "../helpers/devserver.ts";
-import type { Mode } from "../helpers/env.ts";
 import { getErrorMessage } from "../helpers/errors.ts";
 import { fetchWithAuthFallback } from "../helpers/net.ts";
 import { hashSigningKey } from "../helpers/strings.ts";
@@ -50,11 +47,10 @@ const checkpointNewRunResponseSchema = z.object({
 
 export namespace InngestApi {
   export interface Options {
-    baseUrl?: string;
+    baseUrl?: string | (() => string);
     signingKey: string;
     signingKeyFallback: string | undefined;
     fetch: FetchT;
-    mode: Mode;
   }
 
   export interface Subscription {
@@ -82,24 +78,21 @@ export namespace InngestApi {
 }
 
 export class InngestApi {
-  public apiBaseUrl?: string;
   private signingKey: string;
   private signingKeyFallback: string | undefined;
+  private readonly _apiBaseUrl: string | (() => string) | undefined;
   private readonly fetch: FetchT;
-  private mode: Mode;
 
   constructor({
     baseUrl,
     signingKey,
     signingKeyFallback,
     fetch,
-    mode,
   }: InngestApi.Options) {
-    this.apiBaseUrl = baseUrl;
+    this._apiBaseUrl = baseUrl;
     this.signingKey = signingKey;
     this.signingKeyFallback = signingKeyFallback;
     this.fetch = fetch;
-    this.mode = mode;
   }
 
   private get hashedKey(): string {
@@ -127,25 +120,16 @@ export class InngestApi {
     }
   }
 
+  private get apiBaseUrl(): string | undefined {
+    if (typeof this._apiBaseUrl === "function") {
+      return this._apiBaseUrl();
+    }
+    return this._apiBaseUrl;
+  }
+
   private async getTargetUrl(path: string): Promise<URL> {
-    if (this.apiBaseUrl) {
-      return new URL(path, this.apiBaseUrl);
-    }
-
-    let url = new URL(path, defaultInngestApiBaseUrl);
-
-    if (this.mode.isDev && this.mode.isInferred && !this.apiBaseUrl) {
-      const devAvailable = await devServerAvailable(
-        defaultDevServerHost,
-        this.fetch,
-      );
-
-      if (devAvailable) {
-        url = new URL(path, defaultDevServerHost);
-      }
-    }
-
-    return url;
+    const baseUrl = this.apiBaseUrl || defaultInngestApiBaseUrl;
+    return new URL(path, baseUrl);
   }
 
   private async req(

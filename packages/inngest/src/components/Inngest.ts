@@ -1,6 +1,5 @@
 import { InngestApi } from "../api/api.ts";
 import {
-  defaultDevServerHost,
   defaultInngestApiBaseUrl,
   defaultInngestEventBaseUrl,
   dummyEventKey,
@@ -9,9 +8,9 @@ import {
   logPrefix,
 } from "../helpers/consts.ts";
 import { createEntropy } from "../helpers/crypto.ts";
-import { devServerAvailable, devServerUrl } from "../helpers/devserver.ts";
 import {
   allProcessEnv,
+  type Env,
   getFetch,
   getMode,
   inngestHeaders,
@@ -108,9 +107,6 @@ export class Inngest<TClientOpts extends ClientOptions = ClientOptions>
    */
   private eventKey = "";
 
-  private _apiBaseUrl: string | undefined;
-  private _eventBaseUrl: string | undefined;
-
   private readonly inngestApi: InngestApi;
 
   /**
@@ -147,6 +143,7 @@ export class Inngest<TClientOpts extends ClientOptions = ClientOptions>
    * variable if it is not set.
    */
   private _mode!: Mode;
+  private _env: Env = {};
 
   private _appVersion: string | undefined;
 
@@ -156,12 +153,22 @@ export class Inngest<TClientOpts extends ClientOptions = ClientOptions>
    */
   protected experimentalMetadataEnabled = false;
 
-  get apiBaseUrl(): string | undefined {
-    return this._apiBaseUrl;
+  get apiBaseUrl(): string {
+    return (
+      this.options.baseUrl ||
+      this._env[envKeys.InngestApiBaseUrl] ||
+      this._env[envKeys.InngestBaseUrl] ||
+      this._mode.getUrl(defaultInngestApiBaseUrl)
+    );
   }
 
-  get eventBaseUrl(): string | undefined {
-    return this._eventBaseUrl;
+  get eventBaseUrl(): string {
+    return (
+      this.options.baseUrl ||
+      this._env[envKeys.InngestEventApiBaseUrl] ||
+      this._env[envKeys.InngestBaseUrl] ||
+      this._mode.getUrl(defaultInngestEventBaseUrl)
+    );
   }
 
   get env(): string | null {
@@ -170,6 +177,14 @@ export class Inngest<TClientOpts extends ClientOptions = ClientOptions>
 
   get appVersion(): string | undefined {
     return this._appVersion;
+  }
+
+  /**
+   * Returns the `isDev` option if it was explicitly set, or `undefined` if not.
+   * Used by `getMode()` to determine if the client has an explicit mode preference.
+   */
+  get isDev(): boolean | undefined {
+    return this.options.isDev;
   }
 
   /**
@@ -220,23 +235,20 @@ export class Inngest<TClientOpts extends ClientOptions = ClientOptions>
     }
 
     this.id = id;
-
-    this._mode = getMode({
-      explicitMode:
-        typeof isDev === "boolean" ? (isDev ? "dev" : "cloud") : undefined,
-    });
-
+    this._env = allProcessEnv();
+    this._mode = getMode({ isDev, env: this._env });
     this.fetch = getFetch(fetch);
 
+    // TODO: should I be passing the signingKeys like this still? Can the Api
+    // reach back out to the client instead?
     this.inngestApi = new InngestApi({
-      baseUrl: this.apiBaseUrl,
+      baseUrl: () => this.apiBaseUrl,
       signingKey: processEnv(envKeys.InngestSigningKey) || "",
       signingKeyFallback: processEnv(envKeys.InngestSigningKeyFallback),
       fetch: this.fetch,
-      mode: this.mode,
     });
 
-    this.loadModeEnvVars();
+    this.loadEnvDependentConfig();
 
     this.logger = logger;
 
@@ -264,35 +276,23 @@ export class Inngest<TClientOpts extends ClientOptions = ClientOptions>
   public setEnvVars(
     env: Record<string, string | undefined> = allProcessEnv(),
   ): this {
-    this.mode = getMode({ env, client: this });
+    this._env = { ...this._env, ...env };
+    this.loadEnvDependentConfig();
 
     return this;
   }
 
-  private loadModeEnvVars(): void {
-    this._apiBaseUrl =
-      this.options.baseUrl ||
-      this.mode["env"][envKeys.InngestApiBaseUrl] ||
-      this.mode["env"][envKeys.InngestBaseUrl] ||
-      this.mode.getExplicitUrl(defaultInngestApiBaseUrl);
-
-    this._eventBaseUrl =
-      this.options.baseUrl ||
-      this.mode["env"][envKeys.InngestEventApiBaseUrl] ||
-      this.mode["env"][envKeys.InngestBaseUrl] ||
-      this.mode.getExplicitUrl(defaultInngestEventBaseUrl);
-
+  private loadEnvDependentConfig(): void {
+    // TODO: this should probably set the default event key better, right?
+    // although IIRC an empty one flows through correctly?
     this.setEventKey(
-      this.options.eventKey || this.mode["env"][envKeys.InngestEventKey] || "",
+      this.options.eventKey || this._env[envKeys.InngestEventKey] || "",
     );
 
     this.headers = inngestHeaders({
       inngestEnv: this.options.env,
-      env: this.mode["env"],
+      env: this._env,
     });
-
-    this.inngestApi["mode"] = this.mode;
-    this.inngestApi["apiBaseUrl"] = this._apiBaseUrl;
   }
 
   /**
@@ -331,11 +331,6 @@ export class Inngest<TClientOpts extends ClientOptions = ClientOptions>
 
   private get mode(): Mode {
     return this._mode;
-  }
-
-  private set mode(m) {
-    this._mode = m;
-    this.loadModeEnvVars();
   }
 
   /**
@@ -668,7 +663,7 @@ export class Inngest<TClientOpts extends ClientOptions = ClientOptions>
 
     // When sending events, check if the dev server is available.  If so, use the
     // dev server.
-    let url = this.sendEventUrl.href;
+    const url = this.sendEventUrl.href;
 
     /**
      * If in prod mode and key is not present, fail now.
@@ -682,25 +677,6 @@ export class Inngest<TClientOpts extends ClientOptions = ClientOptions>
           toFixNow: fixEventKeyMissingSteps,
         }),
       );
-    }
-
-    /**
-     * If dev mode has been inferred, try to hit the dev server first to see if
-     * it exists. If it does, use it, otherwise fall back to whatever server we
-     * have configured.
-     *
-     * `INNGEST_BASE_URL` is used to set both dev server and prod URLs, so if a
-     * user has set this it means they have already chosen a URL to hit.
-     */
-    if (this.mode.isDev && this.mode.isInferred && !this.eventBaseUrl) {
-      const devAvailable = await devServerAvailable(
-        defaultDevServerHost,
-        this.fetch,
-      );
-
-      if (devAvailable) {
-        url = devServerUrl(defaultDevServerHost, `e/${this.eventKey}`).href;
-      }
     }
 
     const body = await retryWithBackoff(
